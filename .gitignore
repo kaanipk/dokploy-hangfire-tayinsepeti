@@ -1,0 +1,22 @@
+# .NET / Visual Studio
+bin/
+obj/
+.vs/
+*.user
+*.suo
+*.cache
+*.log
+*.pdb
+TestResults/
+publish/
+
+# Environment / Secrets
+.env
+.env.*
+appsettings.Local.json
+appsettings.Development.json
+secrets.json
+
+# OS
+.DS_Store
+Thumbs.db
