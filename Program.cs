@@ -11,6 +11,7 @@ using Microsoft.EntityFrameworkCore;
 using TayinSepeti.Hangfire.Auth;
 using TayinSepeti.Hangfire.Data;
 using TayinSepeti.Hangfire.Jobs;
+using TayinSepeti.Hangfire.Services;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -100,7 +101,10 @@ builder.Services.AddHangfireServer(options =>
     options.ServerName = "tayinsepeti-hangfire";
 });
 
+builder.Services.Configure<NetGsmSettings>(builder.Configuration.GetSection(NetGsmSettings.SectionName));
+builder.Services.AddHttpClient<NetGsmSmsService>();
 builder.Services.AddScoped<PremiumRoleExpirationJob>();
+builder.Services.AddScoped<PendingMatchReminderJob>();
 
 var app = builder.Build();
 
@@ -323,8 +327,17 @@ recurringJobManager.AddOrUpdate<PremiumRoleExpirationJob>(
         TimeZone = turkeyTimeZone
     });
 
+recurringJobManager.AddOrUpdate<PendingMatchReminderJob>(
+    "pending-match-3day-sms-reminder",
+    job => job.ExecuteAsync(CancellationToken.None),
+    Cron.Daily(10, 0),
+    new RecurringJobOptions
+    {
+        TimeZone = turkeyTimeZone
+    });
+
 app.Logger.LogInformation(
-    "Hangfire servisi başlatılıyor. Şema={Schema}, ZamanDilimi={TimeZone}, RecurringJob=premium-role-expiration (03:00)",
+    "Hangfire servisi başlatılıyor. Şema={Schema}, ZamanDilimi={TimeZone}, RecurringJobs=[premium-role-expiration (03:00), pending-match-3day-sms-reminder (10:00)]",
     hangfireSchema,
     turkeyTimeZone.Id);
 
