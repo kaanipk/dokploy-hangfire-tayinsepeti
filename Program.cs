@@ -59,7 +59,7 @@ builder.Services.AddIdentityCore<ApplicationUser>(options =>
     options.Lockout.DefaultLockoutTimeSpan = TimeSpan.FromDays(5);
     options.Lockout.MaxFailedAccessAttempts = 5;
     options.Lockout.AllowedForNewUsers = true;
-    options.User.RequireUniqueEmail = true;
+    options.User.RequireUniqueEmail = false;
 })
 .AddRoles<IdentityRole>()
 .AddEntityFrameworkStores<HangfireDbContext>()
@@ -169,7 +169,8 @@ app.MapGet("/login", (HttpContext ctx, IAntiforgery antiforgery) =>
 app.MapPost("/login", async (
     HttpContext ctx,
     IAntiforgery antiforgery,
-    UserManager<ApplicationUser> userManager) =>
+    UserManager<ApplicationUser> userManager,
+    HangfireDbContext db) =>
 {
     try
     {
@@ -207,7 +208,11 @@ app.MapPost("/login", async (
     ApplicationUser? user;
     if (identifier.Contains('@', StringComparison.Ordinal))
     {
-        user = await userManager.FindByEmailAsync(identifier);
+        var normalizedEmail = userManager.NormalizeEmail(identifier);
+        user = await db.Users
+            .Where(u => u.NormalizedEmail == normalizedEmail)
+            .OrderByDescending(u => u.CreatedAtUtc)
+            .FirstOrDefaultAsync();
     }
     else
     {

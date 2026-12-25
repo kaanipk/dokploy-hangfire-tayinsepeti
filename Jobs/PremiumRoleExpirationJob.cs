@@ -1,6 +1,5 @@
 using System.ComponentModel;
 using Hangfire;
-using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using TayinSepeti.Hangfire.Data;
 
@@ -8,17 +7,16 @@ namespace TayinSepeti.Hangfire.Jobs;
 
 public sealed class PremiumRoleExpirationJob
 {
+    private const int BatchSize = 500;
+
     private readonly HangfireDbContext _db;
-    private readonly UserManager<ApplicationUser> _userManager;
     private readonly ILogger<PremiumRoleExpirationJob> _logger;
 
     public PremiumRoleExpirationJob(
         HangfireDbContext db,
-        UserManager<ApplicationUser> userManager,
         ILogger<PremiumRoleExpirationJob> logger)
     {
         _db = db;
-        _userManager = userManager;
         _logger = logger;
     }
 
@@ -28,7 +26,32 @@ public sealed class PremiumRoleExpirationJob
     public async Task<string> ExecuteAsync(CancellationToken ct = default)
     {
         var now = DateTime.UtcNow;
-        var premiumUsers = await _userManager.GetUsersInRoleAsync(RoleNames.Premium);
+
+        var premiumRoleIds = await _db.Roles
+            .AsNoTracking()
+            .Where(r => r.NormalizedName == "PREMIUM" || r.Name == RoleNames.Premium)
+            .Select(r => r.Id)
+            .ToListAsync(ct);
+
+        if (premiumRoleIds.Count == 0)
+        {
+            const string missingRoleSummary = "Kontrol edilen Premium: 0 | Rolü kaldırılan: 0 | Aktif kalan: 0 | Ödemesiz atlanan: 0 | Hatalı: 0";
+            _logger.LogWarning("Premium rolü bulunamadı. {Summary}", missingRoleSummary);
+            return missingRoleSummary;
+        }
+
+        var premiumUsers = await (
+            from ur in _db.UserRoles.AsNoTracking()
+            join u in _db.Users.AsNoTracking() on ur.UserId equals u.Id
+            where premiumRoleIds.Contains(ur.RoleId)
+            select new
+            {
+                u.Id,
+                u.Name,
+                u.Surname
+            })
+            .Distinct()
+            .ToListAsync(ct);
 
         if (premiumUsers.Count == 0)
         {
@@ -39,25 +62,36 @@ public sealed class PremiumRoleExpirationJob
 
         var userIds = premiumUsers.Select(u => u.Id).ToList();
 
-        var successfulPayments = await _db.Payments
-            .AsNoTracking()
-            .Where(p => userIds.Contains(p.UserId) && p.Status == PaymentStatus.Success)
-            .Select(p => new
+        var successfulPayments = new List<(string UserId, DateTime CreatedAtUtc, DateTime? UpdatedAtUtc, DateTime? ExpiresAtUtc)>();
+        foreach (var chunk in userIds.Chunk(1000))
+        {
+            var chunkIds = chunk.ToList();
+            var rows = await _db.Payments
+                .AsNoTracking()
+                .Where(p => chunkIds.Contains(p.UserId) && p.Status == PaymentStatus.Success)
+                .Select(p => new
+                {
+                    p.UserId,
+                    p.CreatedAtUtc,
+                    p.UpdatedAtUtc,
+                    p.ExpiresAtUtc
+                })
+                .ToListAsync(ct);
+
+            foreach (var r in rows)
             {
-                p.UserId,
-                p.CreatedAtUtc,
-                p.UpdatedAtUtc,
-                p.ExpiresAtUtc
-            })
-            .ToListAsync(ct);
+                successfulPayments.Add((r.UserId, r.CreatedAtUtc, r.UpdatedAtUtc, r.ExpiresAtUtc));
+            }
+        }
 
         var paymentsByUser = successfulPayments
             .GroupBy(p => p.UserId)
             .ToDictionary(g => g.Key, g => g.ToList());
 
-        var removedCount = 0;
+        var expiredUsers = new List<(string Id, string FullName, DateTime LastPaymentUtc, DateTime ExpiryUtc)>();
         var stillActiveCount = 0;
         var skippedNoPaymentCount = 0;
+        var removedCount = 0;
         var failedCount = 0;
 
         foreach (var user in premiumUsers)
@@ -65,10 +99,6 @@ public sealed class PremiumRoleExpirationJob
             if (!paymentsByUser.TryGetValue(user.Id, out var userPayments) || userPayments.Count == 0)
             {
                 skippedNoPaymentCount++;
-                _logger.LogInformation(
-                    "Premium kullanıcı için başarılı ödeme kaydı bulunamadı (manuel/VIP korundu). UserId={UserId}, FullName={FullName}",
-                    user.Id,
-                    $"{user.Name} {user.Surname}".Trim());
                 continue;
             }
 
@@ -87,24 +117,58 @@ public sealed class PremiumRoleExpirationJob
                 continue;
             }
 
-            var result = await _userManager.RemoveFromRoleAsync(user, RoleNames.Premium);
-            if (result.Succeeded)
+            expiredUsers.Add((
+                user.Id,
+                $"{user.Name} {user.Surname}".Trim(),
+                latestPayment.PaymentDateUtc,
+                latestPayment.ExpiryUtc));
+        }
+
+        foreach (var chunk in expiredUsers.Chunk(BatchSize))
+        {
+            var chunkUserIds = chunk.Select(x => x.Id).ToList();
+            try
             {
-                removedCount++;
+                await _db.UserRoles
+                    .Where(ur => premiumRoleIds.Contains(ur.RoleId) && chunkUserIds.Contains(ur.UserId))
+                    .ExecuteDeleteAsync(ct);
+
+                var newStamp = Guid.NewGuid().ToString();
+                await _db.Users
+                    .Where(u => chunkUserIds.Contains(u.Id))
+                    .ExecuteUpdateAsync(s => s.SetProperty(u => u.SecurityStamp, newStamp), ct);
+
+                removedCount += chunkUserIds.Count;
+            }
+            catch (Exception ex)
+            {
+                failedCount += chunkUserIds.Count;
+                _logger.LogError(ex, "Toplu Premium rol kaldırma hatası. ChunkSize={ChunkSize}", chunkUserIds.Count);
+            }
+        }
+
+        if (expiredUsers.Count <= 50)
+        {
+            foreach (var item in expiredUsers)
+            {
                 _logger.LogInformation(
                     "Süresi dolan Premium rolü kaldırıldı. UserId={UserId}, FullName={FullName}, LastPaymentUtc={PaymentDateUtc:O}, ExpiryUtc={ExpiryUtc:O}",
-                    user.Id,
-                    $"{user.Name} {user.Surname}".Trim(),
-                    latestPayment.PaymentDateUtc,
-                    latestPayment.ExpiryUtc);
+                    item.Id,
+                    item.FullName,
+                    item.LastPaymentUtc,
+                    item.ExpiryUtc);
             }
-            else
+        }
+        else
+        {
+            foreach (var item in expiredUsers.Take(10))
             {
-                failedCount++;
-                _logger.LogError(
-                    "Premium rolü kaldırılamadı. UserId={UserId}, Errors={Errors}",
-                    user.Id,
-                    string.Join("; ", result.Errors.Select(e => e.Description)));
+                _logger.LogInformation(
+                    "Örnek (ilk 10) süresi dolan Premium rolü kaldırıldı. UserId={UserId}, FullName={FullName}, LastPaymentUtc={PaymentDateUtc:O}, ExpiryUtc={ExpiryUtc:O}",
+                    item.Id,
+                    item.FullName,
+                    item.LastPaymentUtc,
+                    item.ExpiryUtc);
             }
         }
 
