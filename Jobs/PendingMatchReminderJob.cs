@@ -44,16 +44,14 @@ public sealed class PendingMatchReminderJob
             ct);
 
         var now = DateTime.UtcNow;
-        var windowEnd = now.AddDays(-3);
-        var windowStart = now.AddDays(-4);
+        var cutoffUtc = now.AddDays(-3);
 
         var candidates = await _db.JobActions
             .AsNoTracking()
             .Where(a => a.Status == JobActionStatus.Pending
                 && a.Job.IsActive
                 && a.RequestedJob.IsActive
-                && a.CreatedAtUtc <= windowEnd
-                && a.CreatedAtUtc > windowStart)
+                && a.CreatedAtUtc <= cutoffUtc)
             .Select(a => new
             {
                 ActionId = a.Id,
@@ -67,7 +65,7 @@ public sealed class PendingMatchReminderJob
 
         if (candidates.Count == 0)
         {
-            const string emptySummary = "3 günlük bekleyen talep: 0 | Zaten gönderilmiş: 0 | SMS gönderilen kullanıcı: 0 (0 talep) | Başarısız: 0";
+            const string emptySummary = "3+ günlük bekleyen talep: 0 | Zaten gönderilmiş: 0 | SMS gönderilen kullanıcı: 0 (0 talep) | Başarısız: 0";
             _logger.LogInformation("{Summary}", emptySummary);
             return emptySummary;
         }
@@ -139,7 +137,7 @@ public sealed class PendingMatchReminderJob
             sentActions += group.Count();
         }
 
-        var summary = $"3 günlük bekleyen talep: {candidates.Count} | Zaten gönderilmiş: {alreadyNotifiedCount} | SMS gönderilen kullanıcı: {sentUsers} ({sentActions} talep) | Başarısız: {failedCount}";
+        var summary = $"3+ günlük bekleyen talep: {candidates.Count} | Zaten gönderilmiş: {alreadyNotifiedCount} | SMS gönderilen kullanıcı: {sentUsers} ({sentActions} talep) | Başarısız: {failedCount}";
         _logger.LogInformation("{Summary}", summary);
         return summary;
     }
